@@ -30,6 +30,18 @@ struct ClientEx {
     // Cursor data used for client-side cursor rendering
     Cursor *cursor;
 
+    // Copy of the framebuffer that is uploaded for rendering. libvncclient writes
+    // each update into client->frameBuffer while it is still being received, so
+    // a finished update is copied here (under `mutex`) before it is rendered.
+    // Protected with mutex.
+    uint8_t *displayBuffer;
+
+    // Areas of client->frameBuffer changed by the update being received,
+    // as x, y, w, h. Only used by the thread processing server messages.
+    static const int MaxDirtyRects = 32;
+    int dirtyCount;
+    int dirtyRects[MaxDirtyRects][4];
+
     // Protects modification to framebuffer & cursor
     MUTEX(mutex);
 };
@@ -66,6 +78,8 @@ ClientEx *assignClientExtension(rfbClient *client) {
     if (ex) {
         INIT_MUTEX(ex->mutex);
         ex->cursor = nullptr;
+        ex->displayBuffer = nullptr;
+        ex->dirtyCount = 0;
         setClientExtension(client, ex);
     }
     return ex;
@@ -79,6 +93,7 @@ void freeClientExtension(rfbClient *client) {
     if (ex) {
         TINI_MUTEX(ex->mutex);
         freeCursor(ex->cursor);
+        free(ex->displayBuffer);
         free(ex);
         setClientExtension(client, nullptr);
     }
