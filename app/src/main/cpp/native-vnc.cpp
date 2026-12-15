@@ -6,6 +6,7 @@
  * See COPYING.txt for more details.
  */
 
+#include <algorithm>
 #include <jni.h>
 #include <GLES2/gl2.h>
 #include <rfb/rfbclient.h>
@@ -202,7 +203,71 @@ static rfbBool onHandleCursorPos(rfbClient *client, int x, int y) {
     return TRUE;
 }
 
+/**
+ * libvncclient decodes every update directly into client->frameBuffer while it is
+ * still being received, and it does not take our mutex while doing so. If that
+ * buffer were uploaded for rendering, a frame could show an update only partly
+ * applied, e.g. the top of a moving window at its new position and the bottom at
+ * the old one. So we note which areas each update changes, and only when the whole
+ * update has arrived we copy those areas to ex->displayBuffer, which is what gets
+ * rendered.
+ */
+static void onGotFrameBufferUpdate(rfbClient *client, int x, int y, int w, int h) {
+    auto ex = getClientExtension(client);
+    if (w <= 0 || h <= 0)
+        return;
+
+    if (ex->dirtyCount == ClientEx::MaxDirtyRects) {
+        // Too many separate areas, merge them all into their bounding box
+        int x1 = x, y1 = y, x2 = x + w, y2 = y + h;
+        for (int i = 0; i < ex->dirtyCount; ++i) {
+            auto r = ex->dirtyRects[i];
+            x1 = std::min(x1, r[0]);
+            y1 = std::min(y1, r[1]);
+            x2 = std::max(x2, r[0] + r[2]);
+            y2 = std::max(y2, r[1] + r[3]);
+        }
+        ex->dirtyCount = 0;
+        x = x1, y = y1, w = x2 - x1, h = y2 - y1;
+    }
+
+    auto r = ex->dirtyRects[ex->dirtyCount++];
+    r[0] = x, r[1] = y, r[2] = w, r[3] = h;
+}
+
+/**
+ * Copies areas changed by the finished update to ex->displayBuffer.
+ */
+static void publishFrameBufferUpdate(rfbClient *client) {
+    auto ex = getClientExtension(client);
+    const int bytesPerPixel = client->format.bitsPerPixel / 8;
+
+    LOCK(ex->mutex);
+    if (client->frameBuffer && ex->displayBuffer) {
+        const auto stride = (size_t) ex->fbRealWidth * bytesPerPixel;
+
+        for (int i = 0; i < ex->dirtyCount; ++i) {
+            auto r = ex->dirtyRects[i];
+            const int x1 = std::max(r[0], 0), x2 = std::min(r[0] + r[2], ex->fbRealWidth);
+            const int y1 = std::max(r[1], 0), y2 = std::min(r[1] + r[3], ex->fbRealHeight);
+            if (x1 >= x2 || y1 >= y2)
+                continue;
+
+            const auto rowBytes = (size_t) (x2 - x1) * bytesPerPixel;
+            for (int y = y1; y < y2; ++y) {
+                const auto offset = y * stride + (size_t) x1 * bytesPerPixel;
+                memcpy(ex->displayBuffer + offset, client->frameBuffer + offset, rowBytes);
+            }
+        }
+    }
+    UNLOCK(ex->mutex);
+
+    ex->dirtyCount = 0;
+}
+
 static void onFinishedFrameBufferUpdate(rfbClient *client) {
+    publishFrameBufferUpdate(client);
+
     auto obj = getManagedClient(client);
     auto env = context.getEnv();
 
@@ -230,16 +295,23 @@ static rfbBool onMallocFrameBuffer(rfbClient *client) {
     LOCK(ex->mutex);
     {
 
-        if (client->frameBuffer)
-            free(client->frameBuffer);
+        free(client->frameBuffer);
+        free(ex->displayBuffer);
 
         client->frameBuffer = static_cast<uint8_t *>(malloc(allocSize));
+        ex->displayBuffer = static_cast<uint8_t *>(malloc(allocSize));
+        ex->dirtyCount = 0;
 
-        if (client->frameBuffer) {
+        if (client->frameBuffer && ex->displayBuffer) {
             ex->fbRealWidth = width;
             ex->fbRealHeight = height;
             memset(client->frameBuffer, 0, allocSize); //Clear any garbage
+            memset(ex->displayBuffer, 0, allocSize);
         } else {
+            free(client->frameBuffer);
+            free(ex->displayBuffer);
+            client->frameBuffer = nullptr;
+            ex->displayBuffer = nullptr;
             ex->fbRealWidth = 0;
             ex->fbRealHeight = 0;
         }
@@ -287,6 +359,7 @@ static void setCallbacks(rfbClient *client) {
     client->GotXCutText = onGotXCutTextLatin1;
     client->GotXCutTextUTF8 = onGotXCutTextUTF8;
     client->HandleCursorPos = onHandleCursorPos;
+    client->GotFrameBufferUpdate = onGotFrameBufferUpdate;
     client->FinishedFrameBufferUpdate = onFinishedFrameBufferUpdate;
     client->MallocFrameBuffer = onMallocFrameBuffer;
     client->GotCursorShape = onGotCursorShape;
@@ -524,7 +597,7 @@ Java_com_gaurav_avnc_vnc_VncClient_nativeUploadFrameTexture(JNIEnv * /*env*/, jo
 
     LOCK(ex->mutex);
 
-    if (client->frameBuffer) {
+    if (ex->displayBuffer) {
         glTexImage2D(GL_TEXTURE_2D,
                      0,
                      GL_RGBA,
@@ -533,9 +606,9 @@ Java_com_gaurav_avnc_vnc_VncClient_nativeUploadFrameTexture(JNIEnv * /*env*/, jo
                      0,
                      GL_RGBA,
                      GL_UNSIGNED_BYTE,
-                     client->frameBuffer);
+                     ex->displayBuffer);
 
-        // Note: client->frameBuffer data is actually in 'BGRA' format, instead of 'RGBA'.
+        // Note: displayBuffer data is actually in 'BGRA' format, instead of 'RGBA'.
         // But OpenGL ES doesn't support that directly. So we use 'GL_RGBA' here, and flip
         // the components to correct order inside fragment shader.
     }
