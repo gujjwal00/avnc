@@ -12,6 +12,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
+import com.gaurav.avnc.util.ClipboardCodec
+import com.gaurav.avnc.util.LegacyEncoding
 
 /**
  * This is a thin wrapper around native client.
@@ -119,6 +121,14 @@ class VncClient(private val observer: Observer) {
      */
     @Volatile
     private var lastCutText: String? = null
+
+    /** 上次发送的剪贴板原始字节，用于字节级回显抑制。 */
+    @Volatile
+    private var lastSentCutTextBytes: ByteArray? = null
+
+    /** 从对端 legacy 帧学到的字符集，作为下一次解码的 hint。 */
+    @Volatile
+    private var legacyEncoding: LegacyEncoding? = null
 
     /**
      * Setup different properties for this client.
@@ -231,12 +241,20 @@ class VncClient(private val observer: Observer) {
      */
     fun sendCutText(text: String) = ifConnectedAndInteractive {
         if (text != lastCutText) {
-            val sent = if (nativeIsUTF8CutTextSupported(nativePtr))
-                nativeSendCutText(nativePtr, text.toByteArray(StandardCharsets.UTF_8), true)
-            else
-                nativeSendCutText(nativePtr, text.toByteArray(StandardCharsets.ISO_8859_1), false)
-            if (sent)
+            // Never encode with ISO-8859-1 here: it silently replaces every
+            // non-Latin-1 character (e.g. CJK) with 0x3F, and [lastCutText]
+            // would then suppress any later retry for the whole session.
+            // The native layer picks the wire format from the isUTF8 flag:
+            //   true  -> TightVNC private UTF-8 frame / standard ExtendedClipboard
+            //   false -> legacy ClientCutText (UTF-8 bytes are still the best
+            //           payload; [ClipboardCodec] handles the reverse path).
+            val bytes = text.toByteArray(StandardCharsets.UTF_8)
+            val isUTF8 = nativeIsUTF8CutTextSupported(nativePtr)
+            val sent = nativeSendCutText(nativePtr, bytes, isUTF8)
+            if (sent) {
                 lastCutText = text
+                lastSentCutTextBytes = bytes
+            }
         }
     }
 
@@ -381,12 +399,24 @@ class VncClient(private val observer: Observer) {
 
     @Keep
     private fun cbGotXCutText(bytes: ByteArray, isUTF8: Boolean) {
-        (if (isUTF8) StandardCharsets.UTF_8 else StandardCharsets.ISO_8859_1).let {
-            val cutText = it.decode(ByteBuffer.wrap(bytes)).toString()
-            if (cutText != lastCutText) {
-                lastCutText = cutText
-                observer.onCutTextReceived(cutText)
-            }
+        // 字节级回显抑制：对端会把我们刚发过去的剪贴板内容原样回传，
+        // 字符串级去重可能因编码往返不匹配而漏掉，字节一致即可判为回显。
+        if (lastSentCutTextBytes != null && lastSentCutTextBytes!!.contentEquals(bytes)) {
+            return
+        }
+        val cutText: String
+        if (isUTF8) {
+            cutText = StandardCharsets.UTF_8.decode(ByteBuffer.wrap(bytes)).toString()
+        } else {
+            // 无字符集信息的 legacy 帧：用连接上学到的编码做 hint 解码，
+            // 并把本次解码结果存为新 hint（对端编码几乎不会中途切换）。
+            val decoded = ClipboardCodec.decodeWithHint(bytes, legacyEncoding)
+            legacyEncoding = decoded.encoding
+            cutText = decoded.text
+        }
+        if (cutText != lastCutText) {
+            lastCutText = cutText
+            observer.onCutTextReceived(cutText)
         }
     }
 

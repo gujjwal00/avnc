@@ -371,6 +371,13 @@ Java_com_gaurav_avnc_vnc_VncClient_nativeInit(JNIEnv *env, jobject /*thiz*/, jlo
     client->serverPort = port < 100 ? port + 5900 : port;
 
     if (rfbClientConnect(client) && rfbClientInitialise(client)) {
+        // TightVNC private UTF-8 clipboard extension: the server only starts
+        // sending SERVER_CUT_TEXT_UTF8 once it has received ENABLE_CUT_TEXT_UTF8.
+        // 0xFC is an unknown message id for every other server, so only send it
+        // when the server advertised the Tight (16) security type.
+        if (client->tightCutTextUTF8Available && !SendTightEnableCutTextUTF8(client))
+            rfbClientErr("nativeInit: failed to enable UTF-8 clipboard extension\n");
+
         return JNI_TRUE;
     }
 
@@ -452,12 +459,20 @@ Java_com_gaurav_avnc_vnc_VncClient_nativeSendCutText(JNIEnv *env, jobject /*thiz
                                                      jboolean is_utf8) {
     auto client = (rfbClient *) client_ptr;
     auto textBuffer = env->GetByteArrayElements(bytes, nullptr);
+    if (!textBuffer) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return JNI_FALSE;
+    }
     auto textLen = env->GetArrayLength(bytes);
     auto textChars = reinterpret_cast<char *>(textBuffer);
 
-    rfbBool result = is_utf8
-                     ? SendClientCutTextUTF8(client, textChars, textLen)
-                     : SendClientCutText(client, textChars, textLen);
+    rfbBool result;
+    if (!is_utf8)
+        result = SendClientCutText(client, textChars, textLen);
+    else if (client->tightCutTextUTF8Available)
+        result = SendTightClientCutTextUTF8(client, textChars, textLen);
+    else
+        result = SendClientCutTextUTF8(client, textChars, textLen);
 
     env->ReleaseByteArrayElements(bytes, textBuffer, JNI_ABORT);
     return (jboolean) result;
@@ -466,7 +481,9 @@ Java_com_gaurav_avnc_vnc_VncClient_nativeSendCutText(JNIEnv *env, jobject /*thiz
 extern "C"
 JNIEXPORT jboolean JNICALL
 Java_com_gaurav_avnc_vnc_VncClient_nativeIsUTF8CutTextSupported(JNIEnv * /*env*/, jobject /*thiz*/, jlong client_ptr) {
-    return (jboolean) (((rfbClient *) client_ptr)->extendedClipboardServerCapabilities != 0);
+    auto client = (rfbClient *) client_ptr;
+    return (jboolean) (client->tightCutTextUTF8Available
+                       || client->extendedClipboardServerCapabilities != 0);
 }
 
 extern "C"
