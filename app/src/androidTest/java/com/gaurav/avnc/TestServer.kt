@@ -88,7 +88,9 @@ class TestServer(name: String = "Friends") {
 
     fun sendCutText(str: String) {
         queuedActions.transfer {
-            val bytes = StandardCharsets.ISO_8859_1.encode(str).array()
+            // 客户端已按 UTF-8 收发剪贴板，测试服务端同步升级，
+            // 否则非 ASCII 用例会因编码假设不同而失败。
+            val bytes = str.toByteArray(StandardCharsets.UTF_8)
             it.write(3) //ServerCutText
             it.write(ByteArray(3)) //Padding
             it.write(toByteArray(bytes.size))
@@ -238,7 +240,7 @@ class TestServer(name: String = "Friends") {
                     val textBuffer = ByteArray(length)
                     val read = input.read(textBuffer)
                     check(read == length)
-                    receivedCutText = textBuffer.toString(StandardCharsets.ISO_8859_1)
+                    receivedCutText = textBuffer.toString(StandardCharsets.UTF_8)
                 }
 
                 -1 -> break //EOF

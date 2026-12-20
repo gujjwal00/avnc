@@ -1,6 +1,6 @@
 [submodule "extern/libvncserver"]
 	path = extern/libvncserver
-	url = ../../gujjwal00/libvncserver.git
+	url = https://github.com/mowsxc/libvncserver.git
 [submodule "extern/vcpkg"]
 	path = extern/vcpkg
 	url = ../../gujjwal00/vcpkg.git
